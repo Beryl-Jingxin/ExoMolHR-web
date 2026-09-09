@@ -2208,7 +2208,11 @@ def process_iso_worker(
         Smin,
     )
     output_path = Path(results_dir) / output_filename
-    df.to_csv(output_path, index=False)
+    # Keep S numeric for filtering, statistics, and the Parquet plot cache,
+    # but write the downloadable CSV using the requested Fortran-style format.
+    csv_df = df.copy()
+    csv_df["S"] = csv_df["S"].map(lambda value: f"{float(value):10.4E}")
+    csv_df.to_csv(output_path, index=False)
     try:
         df[["nu", "S"]].to_parquet(get_result_parquet_path(output_path), index=False)
     except Exception:
