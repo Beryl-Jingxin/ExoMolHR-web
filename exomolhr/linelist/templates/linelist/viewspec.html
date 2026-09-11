@@ -405,6 +405,465 @@
                 }
             }, 60000);
         }
+        var exportTarget = document.querySelector('.plot-container');
+        var plotRoot = document.querySelector('.bokeh-plot');
+        var EXPORT_DPI = 300;
+        var CSS_DPI = 96;
+
+        function findShadowElements(root, selector, results) {
+            results = results || [];
+            root.querySelectorAll(selector).forEach(function(node) { results.push(node); });
+            root.querySelectorAll('*').forEach(function(node) {
+                if (node.shadowRoot) findShadowElements(node.shadowRoot, selector, results);
+            });
+            return results;
+        }
+
+        function getBokehModel(id) {
+            if (!id || !window.Bokeh || !window.Bokeh.documents) return null;
+            for (var i = 0; i < window.Bokeh.documents.length; i++) {
+                var doc = window.Bokeh.documents[i];
+                if (doc.get_model_by_id) {
+                    var model = doc.get_model_by_id(id);
+                    if (model) return model;
+                }
+                if (doc._all_models && doc._all_models.get) {
+                    var privateModel = doc._all_models.get(id);
+                    if (privateModel) return privateModel;
+                }
+            }
+            return null;
+        }
+
+        function currentExportFilename() {
+            var saveToolId = plotRoot ? plotRoot.getAttribute('data-save-tool-log-id') : null;
+            var saveTool = getBokehModel(saveToolId);
+            return saveTool && saveTool.filename ? saveTool.filename : 'spectrum-plot.png';
+        }
+
+        function getVisiblePlotCanvases() {
+            var canvases = findShadowElements(exportTarget, 'canvas').filter(function(canvas) {
+                var rect = canvas.getBoundingClientRect();
+                var style = getComputedStyle(canvas);
+                return rect.width > 100 && rect.height > 100 &&
+                    style.display !== 'none' && style.visibility !== 'hidden' &&
+                    Number(style.opacity || 1) !== 0;
+            });
+            if (!canvases.length) return [];
+            canvases.sort(function(a, b) {
+                var ar = a.getBoundingClientRect();
+                var br = b.getBoundingClientRect();
+                return (br.width * br.height) - (ar.width * ar.height);
+            });
+            var largestRect = canvases[0].getBoundingClientRect();
+            return canvases.filter(function(canvas) {
+                var rect = canvas.getBoundingClientRect();
+                return Math.abs(rect.width - largestRect.width) < 2 &&
+                    Math.abs(rect.height - largestRect.height) < 2;
+            });
+        }
+
+        function getVisibleLegend() {
+            var legends = findShadowElements(exportTarget, '[data-legend-items]').filter(function(node) {
+                var style = getComputedStyle(node);
+                return node.offsetWidth > 0 && node.offsetHeight > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden';
+            });
+            return legends.length ? legends[legends.length - 1] : null;
+        }
+
+        function getVisiblePlotView() {
+            if (!window.Bokeh || !window.Bokeh.index) return null;
+            var roots = window.Bokeh.index instanceof Map ?
+                Array.from(window.Bokeh.index.values()) : Object.values(window.Bokeh.index);
+            var seen = new Set();
+            var candidates = [];
+            function visit(view) {
+                if (!view || seen.has(view)) return;
+                seen.add(view);
+                if (view.canvas_view && view.canvas_view.primary) {
+                    var canvas = view.canvas_view.primary.canvas;
+                    var rect = canvas ? canvas.getBoundingClientRect() : null;
+                    if (rect && rect.width > 100 && rect.height > 100) candidates.push(view);
+                }
+                var children = view.child_views;
+                if (children) Array.from(children).forEach(visit);
+            }
+            roots.forEach(visit);
+            return candidates.length ? candidates[candidates.length - 1] : null;
+        }
+
+        function redrawPlotAtPixelRatio(plotView, pixelRatio) {
+            var layers = [plotView.canvas_view.primary, plotView.canvas_view.overlays];
+            var original = layers.map(function(layer) {
+                return {
+                    layer: layer,
+                    pixelRatio: layer.pixel_ratio,
+                    width: layer.canvas.width,
+                    height: layer.canvas.height
+                };
+            });
+            layers.forEach(function(layer) {
+                layer.pixel_ratio = pixelRatio;
+                layer.canvas.width = Math.round(layer.bbox.width * pixelRatio);
+                layer.canvas.height = Math.round(layer.bbox.height * pixelRatio);
+            });
+            plotView.invalidate_painters('everything');
+            plotView.repaint();
+            return function restorePlotResolution() {
+                original.forEach(function(state) {
+                    state.layer.pixel_ratio = state.pixelRatio;
+                    state.layer.canvas.width = state.width;
+                    state.layer.canvas.height = state.height;
+                });
+                plotView.invalidate_painters('everything');
+                plotView.repaint();
+            };
+        }
+
+        function afterTwoFrames() {
+            return new Promise(function(resolve) {
+                requestAnimationFrame(function() { requestAnimationFrame(resolve); });
+            });
+        }
+
+        function labelRuns(labelNode) {
+            var runs = [];
+            function walk(node, position) {
+                if (node.nodeType === Node.TEXT_NODE) {
+                    if (node.nodeValue) runs.push({ text: node.nodeValue, position: position });
+                    return;
+                }
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                var tag = node.tagName.toLowerCase();
+                var nextPosition = tag === 'sup' ? 'sup' : (tag === 'sub' ? 'sub' : position);
+                node.childNodes.forEach(function(child) { walk(child, nextPosition); });
+            }
+            walk(labelNode, 'normal');
+            return runs;
+        }
+
+        function setRunFont(ctx, run, pixelRatio) {
+            var size = (run.position === 'normal' ? 16 : 11) * pixelRatio;
+            ctx.font = size + 'px Arial, "DejaVu Sans", sans-serif';
+        }
+
+        function measureRuns(ctx, runs, pixelRatio) {
+            return runs.reduce(function(width, run) {
+                setRunFont(ctx, run, pixelRatio);
+                return width + ctx.measureText(run.text).width;
+            }, 0);
+        }
+
+        function drawRuns(ctx, runs, x, baseline, pixelRatio) {
+            ctx.fillStyle = '#333333';
+            ctx.textBaseline = 'alphabetic';
+            runs.forEach(function(run) {
+                setRunFont(ctx, run, pixelRatio);
+                var y = baseline;
+                if (run.position === 'sup') y -= 6 * pixelRatio;
+                if (run.position === 'sub') y += 4 * pixelRatio;
+                ctx.fillText(run.text, x, y);
+                x += ctx.measureText(run.text).width;
+            });
+        }
+
+        function buildExportCanvas() {
+            var plotLayers = getVisiblePlotCanvases();
+            if (!plotLayers.length) throw new Error('Visible Bokeh canvas not found');
+
+            var source = plotLayers[0];
+            var sourceRect = source.getBoundingClientRect();
+            // Preserve Bokeh's intrinsic backing resolution. Upscaling the already
+            // rasterized canvas here makes Chrome exports softer and less compressible.
+            var pixelRatio = source.width / sourceRect.width;
+            var plotWidth = source.width;
+            var plotHeight = source.height;
+            var legend = getVisibleLegend();
+            var buttons = legend ? Array.from(legend.querySelectorAll('button[data-legend-index]')) : [];
+
+            var measureCanvas = document.createElement('canvas');
+            var measureCtx = measureCanvas.getContext('2d');
+            var markerGap = 7 * pixelRatio;
+            var itemGap = 22 * pixelRatio;
+            var sidePadding = 16 * pixelRatio;
+            var rowHeight = 34 * pixelRatio;
+            var items = buttons.map(function(button) {
+                var marker = button.querySelector('[aria-hidden="true"]');
+                var label = button.lastElementChild;
+                var markerStyle = marker ? getComputedStyle(marker) : null;
+                var markerCssWidth = markerStyle ? parseFloat(markerStyle.width) : 24;
+                var runs = label ? labelRuns(label) : [{ text: button.textContent.trim(), position: 'normal' }];
+                return {
+                    color: markerStyle ? markerStyle.backgroundColor : '#333333',
+                    isDot: markerCssWidth <= 14,
+                    markerWidth: markerCssWidth * pixelRatio,
+                    runs: runs,
+                    textWidth: measureRuns(measureCtx, runs, pixelRatio)
+                };
+            });
+            items.forEach(function(item) {
+                item.width = item.markerWidth + markerGap + item.textWidth;
+            });
+
+            var availableWidth = plotWidth - sidePadding * 2;
+            var rows = [];
+            var row = [];
+            var rowWidth = 0;
+            items.forEach(function(item) {
+                var nextWidth = row.length ? rowWidth + itemGap + item.width : item.width;
+                if (row.length && nextWidth > availableWidth) {
+                    rows.push({ items: row, width: rowWidth });
+                    row = [];
+                    rowWidth = 0;
+                }
+                if (row.length) rowWidth += itemGap;
+                row.push(item);
+                rowWidth += item.width;
+            });
+            if (row.length) rows.push({ items: row, width: rowWidth });
+
+            var legendPadding = buttons.length ? 12 * pixelRatio : 0;
+            var legendHeight = rows.length * rowHeight + legendPadding * 2;
+            var output = document.createElement('canvas');
+            output.width = plotWidth;
+            output.height = plotHeight + legendHeight;
+            var ctx = output.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, output.width, output.height);
+
+            plotLayers.forEach(function(layer) {
+                ctx.drawImage(layer, 0, 0, plotWidth, plotHeight);
+            });
+
+            rows.forEach(function(currentRow, rowIndex) {
+                var x = (plotWidth - currentRow.width) / 2;
+                var centerY = plotHeight + legendPadding + rowIndex * rowHeight + rowHeight / 2;
+                currentRow.items.forEach(function(item, itemIndex) {
+                    ctx.fillStyle = item.color;
+                    if (item.isDot) {
+                        var radius = 5 * pixelRatio;
+                        ctx.beginPath();
+                        ctx.arc(x + radius, centerY, radius, 0, Math.PI * 2);
+                        ctx.fill();
+                    } else {
+                        ctx.fillRect(x, centerY - 2 * pixelRatio, item.markerWidth, 4 * pixelRatio);
+                    }
+                    var textX = x + item.markerWidth + markerGap;
+                    drawRuns(ctx, item.runs, textX, centerY + 5 * pixelRatio, pixelRatio);
+                    x += item.width + (itemIndex < currentRow.items.length - 1 ? itemGap : 0);
+                });
+            });
+            return output;
+        }
+
+        function crc32(bytes) {
+            var table = crc32.table;
+            if (!table) {
+                table = [];
+                for (var n = 0; n < 256; n++) {
+                    var c = n;
+                    for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                    table[n] = c >>> 0;
+                }
+                crc32.table = table;
+            }
+            var crc = 0xffffffff;
+            for (var i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+            return (crc ^ 0xffffffff) >>> 0;
+        }
+
+        function writeUint32(bytes, offset, value) {
+            bytes[offset] = (value >>> 24) & 0xff;
+            bytes[offset + 1] = (value >>> 16) & 0xff;
+            bytes[offset + 2] = (value >>> 8) & 0xff;
+            bytes[offset + 3] = value & 0xff;
+        }
+
+        function makePngChunk(type, data) {
+            var chunk = new Uint8Array(12 + data.length);
+            writeUint32(chunk, 0, data.length);
+            for (var i = 0; i < 4; i++) chunk[4 + i] = type.charCodeAt(i);
+            chunk.set(data, 8);
+            writeUint32(chunk, 8 + data.length, crc32(chunk.slice(4, 8 + data.length)));
+            return chunk;
+        }
+
+        function pngBlobWithDpi(blob, dpi) {
+            return blob.arrayBuffer().then(function(buffer) {
+                var input = new Uint8Array(buffer);
+                var pixelsPerMetre = Math.round(dpi / 0.0254);
+                var physData = new Uint8Array(9);
+                writeUint32(physData, 0, pixelsPerMetre);
+                writeUint32(physData, 4, pixelsPerMetre);
+                physData[8] = 1;
+                var physChunk = makePngChunk('pHYs', physData);
+                var parts = [input.slice(0, 8)];
+                var offset = 8;
+                while (offset + 12 <= input.length) {
+                    var length = ((input[offset] << 24) | (input[offset + 1] << 16) |
+                        (input[offset + 2] << 8) | input[offset + 3]) >>> 0;
+                    var end = offset + 12 + length;
+                    var type = String.fromCharCode(input[offset + 4], input[offset + 5], input[offset + 6], input[offset + 7]);
+                    if (type !== 'pHYs') parts.push(input.slice(offset, end));
+                    if (type === 'IHDR') parts.push(physChunk);
+                    offset = end;
+                    if (type === 'IEND') break;
+                }
+                return new Blob(parts, { type: 'image/png' });
+            });
+        }
+
+        function downloadPng(canvas, filename) {
+            canvas.toBlob(function(blob) {
+                if (!blob) throw new Error('Unable to create PNG');
+                pngBlobWithDpi(blob, EXPORT_DPI).then(function(dpiBlob) {
+                    var link = document.createElement('a');
+                    link.href = URL.createObjectURL(dpiBlob);
+                    link.download = filename;
+                    link.click();
+                    setTimeout(function() { URL.revokeObjectURL(link.href); }, 1000);
+                }).catch(function(error) {
+                    console.error('Unable to set PNG DPI:', error);
+                    window.alert('Unable to create the PNG file.');
+                });
+            }, 'image/png');
+        }
+
+        async function exportPlot(button) {
+            if (button.getAttribute && button.getAttribute('data-exporting') === 'true') return;
+            if (button.setAttribute) button.setAttribute('data-exporting', 'true');
+            button.disabled = true;
+            var restorePlotResolution = null;
+            try {
+                var plotView = getVisiblePlotView();
+                if (plotView) {
+                    restorePlotResolution = redrawPlotAtPixelRatio(plotView, EXPORT_DPI / CSS_DPI);
+                    await afterTwoFrames();
+                }
+                var exportCanvas = buildExportCanvas();
+                if (restorePlotResolution) {
+                    restorePlotResolution();
+                    restorePlotResolution = null;
+                }
+                downloadPng(exportCanvas, currentExportFilename());
+            } catch (error) {
+                console.error('Plot export failed:', error);
+                window.alert('Unable to export the plot. Please try again after rendering finishes.');
+            } finally {
+                if (restorePlotResolution) restorePlotResolution();
+                button.disabled = false;
+                if (button.removeAttribute) button.removeAttribute('data-exporting');
+            }
+        }
+
+        function installVectorToolbarIcons() {
+            var wheelZoomData = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBmaWxsPSJub25lIiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iNCIgeT0iMiIgd2lkdGg9IjEwIiBoZWlnaHQ9IjE4IiByeD0iNSIvPjxwYXRoIGQ9Ik05IDV2NCIvPjxjaXJjbGUgY3g9IjE3IiBjeT0iMTUiIHI9IjQiLz48cGF0aCBkPSJNMjAgMThsMyAzIi8+PC9zdmc+';
+            var wheelZoomSvg = 'url("' + wheelZoomData + '")';
+            var modelIconByType = {
+                PanTool: '--bokeh-icon-pan',
+                BoxZoomTool: '--bokeh-icon-box-zoom',
+                WheelZoomTool: wheelZoomData,
+                ResetTool: '--bokeh-icon-reset',
+                SaveTool: '--bokeh-icon-save',
+                HoverTool: '--bokeh-icon-hover'
+            };
+            var iconRules = [
+                ['pan', 'var(--bokeh-icon-pan)'],
+                ['box-zoom', 'var(--bokeh-icon-box-zoom)'],
+                ['wheel-zoom', wheelZoomSvg],
+                ['reset', 'var(--bokeh-icon-reset)'],
+                ['save', 'var(--bokeh-icon-save)'],
+                ['hover', 'var(--bokeh-icon-hover)']
+            ];
+            if (window.Bokeh && window.Bokeh.documents) {
+                window.Bokeh.documents.forEach(function(doc) {
+                    var models = doc._all_models && doc._all_models.values ?
+                        Array.from(doc._all_models.values()) : [];
+                    models.forEach(function(model) {
+                        var modelType = model.type ||
+                            (model.constructor && (model.constructor.__name__ || model.constructor.name));
+                        var persistentIcon = modelIconByType[modelType];
+                        if (persistentIcon && model.icon !== persistentIcon) {
+                            model.icon = persistentIcon;
+                        }
+                    });
+                });
+            }
+            function visit(root) {
+                if (root instanceof ShadowRoot && !root.querySelector('style[data-exomolhr-vector-tools]')) {
+                    var style = document.createElement('style');
+                    style.setAttribute('data-exomolhr-vector-tools', 'true');
+                    var rules = iconRules.map(function(rule) {
+                        return '.bk-tool-icon-' + rule[0] + ' {' +
+                            'background-color: transparent !important;' +
+                            'mask-image: none !important; -webkit-mask-image: none !important;' +
+                            'background-image: ' + rule[1] + ' !important;' +
+                            'background-repeat: no-repeat !important;' +
+                            'background-position: center center !important;' +
+                            'background-size: 60% 60% !important;' +
+                        '}';
+                    });
+                    style.textContent = rules.join('\n');
+                    root.appendChild(style);
+                }
+                root.querySelectorAll('*').forEach(function(node) {
+                    if (node.shadowRoot) visit(node.shadowRoot);
+                });
+            }
+            visit(document);
+        }
+
+        // Bokeh 3.3.3 uses SVG masks for most tools and a PNG for wheel zoom.
+        // Safari can print a mask's background color as a grey square. Rendering
+        // every icon as a transparent SVG background keeps it sharp and printable.
+        function installVectorToolbarIconsWhenReady(attempt) {
+            installVectorToolbarIcons();
+            if (!findShadowElements(document, '.bk-tool-icon').length && attempt < 50) {
+                setTimeout(function() { installVectorToolbarIconsWhenReady(attempt + 1); }, 100);
+            }
+        }
+        installVectorToolbarIconsWhenReady(0);
+        window.addEventListener('beforeprint', installVectorToolbarIcons);
+
+        function saveToolButtonFromEvent(event) {
+            var path = event.composedPath ? event.composedPath() : [];
+            var icon = path.find(function(node) {
+                return node && node.classList && node.classList.contains('bk-tool-icon-save');
+            });
+            var titledControl = path.find(function(node) {
+                if (!node || !node.getAttribute) return false;
+                var title = node.getAttribute('title');
+                return title === 'Save' || title === 'Save plot';
+            });
+            if (!icon && !titledControl) return null;
+            return path.find(function(node) {
+                return node && node.tagName && node.tagName.toLowerCase() === 'button';
+            }) || titledControl || icon;
+        }
+
+        // Bokeh downloads on pointerup, before a click event is dispatched.
+        // Capture both pointer phases so only the legend-aware PNG is produced.
+        document.addEventListener('pointerdown', function(event) {
+            if (!saveToolButtonFromEvent(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+        }, true);
+        document.addEventListener('pointerup', function(event) {
+            var button = saveToolButtonFromEvent(event);
+            if (!button) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            exportPlot(button);
+        }, true);
+        document.addEventListener('click', function(event) {
+            if (!saveToolButtonFromEvent(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+        }, true);
     });
 </script>
 

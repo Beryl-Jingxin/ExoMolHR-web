@@ -1742,6 +1742,10 @@ def get_bokeh_html(
         if (itemCount === 0) {{
             return [];
         }}
+        // Keep small legends deterministic across browser font/layout timing.
+        if (itemCount <= 3) {{
+            return [itemCount];
+        }}
         for (let rowCount = 1; rowCount <= itemCount; rowCount++) {{
             const rowSizes = getLegendRowsForCount(itemCount, rowCount);
             if (!rowSizes.length) {{
@@ -1831,6 +1835,9 @@ def get_bokeh_html(
     }}
 
     let legendLayoutTimer = null;
+    const legendResizeObserver = typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(function() {{ scheduleLegendLayout(); }})
+        : null;
     function scheduleLegendLayout() {{
         window.clearTimeout(legendLayoutTimer);
         legendLayoutTimer = window.setTimeout(layoutPlotLegends, 50);
@@ -1877,6 +1884,14 @@ def get_bokeh_html(
             setLegendButtonState(index, legendState[index]);
         }}
         if (found) {{
+            if (legendResizeObserver) {{
+                for (const root of queryAll(".exomolhr-plot-legend")) {{
+                    if (root.dataset.exomolhrResizeObserved !== "true") {{
+                        root.dataset.exomolhrResizeObserved = "true";
+                        legendResizeObserver.observe(root);
+                    }}
+                }}
+            }}
             scheduleLegendLayout();
         }}
         return found;
@@ -2065,7 +2080,11 @@ def get_bokeh_html(
 }})();
 </script>
 """
-    html = '<div class="bokeh-plot">' + bokeh_script + bokeh_div + interaction_script + "</div>"
+    html = (
+        f'<div class="bokeh-plot" data-save-tool-log-id="{save_tool_log.id}" '
+        f'data-save-tool-lin-id="{save_tool_lin.id}">'
+        + bokeh_script + bokeh_div + interaction_script + "</div>"
+    )
     return html
 
 
