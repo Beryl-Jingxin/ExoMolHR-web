@@ -746,6 +746,7 @@ def _run_calc_job(
     iso_slugs,
     iso_specs,
     iso_formula_html_by_slug,
+    ajax_url,
     numin,
     numax,
     T,
@@ -785,6 +786,7 @@ def _run_calc_job(
             result_range_min,
             result_range_max,
             iso_formula_html_by_slug=iso_formula_html_by_slug,
+            ajax_url=ajax_url,
         )
         bokeh_filename = f"{job_id}_bokeh.html"
         bokeh_path = _get_jobs_dir() / bokeh_filename
@@ -985,6 +987,7 @@ def get_data(request):
         ))
 
     iso_formula_html_by_slug = get_isotopologue_formula_html_by_slug(iso_slugs)
+    ajax_url = reverse("linelist:ajax_data")
 
     job_id = _make_job_id()
     _write_job_state(job_id, {"status": "pending", "created_at": time.time()})
@@ -996,6 +999,7 @@ def get_data(request):
             "iso_slugs": iso_slugs,
             "iso_specs": iso_specs,
             "iso_formula_html_by_slug": iso_formula_html_by_slug,
+            "ajax_url": ajax_url,
             "numin": numin,
             "numax": numax,
             "T": T,
@@ -1294,6 +1298,7 @@ def get_bokeh_html(
     range_min=None,
     range_max=None,
     iso_formula_html_by_slug=None,
+    ajax_url=None,
 ):
     curdoc().theme = 'caliber'
     request_numin = float(numin)
@@ -1775,7 +1780,8 @@ def get_bokeh_html(
         layer_order_source=layer_order_source,
     ), code=""))
 
-    ajax_url = reverse("linelist:ajax_data")
+    if ajax_url is None:
+        ajax_url = reverse("linelist:ajax_data")
     zoom_state_source = ColumnDataSource(data=dict(
         dynamic_ready=[bool(flag) for flag in full_available_flags],
         dynamic_counts=[int(c) for c in full_counts],
