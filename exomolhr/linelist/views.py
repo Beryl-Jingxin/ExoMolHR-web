@@ -1,8 +1,9 @@
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from html import escape
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread, get_ident
 from zipfile import ZipFile
+from django.db import close_old_connections
 from django.shortcuts import redirect, render
 
 from django.http import Http404, JsonResponse, HttpResponse, FileResponse
@@ -14,6 +15,7 @@ import logging
 import json
 import re
 import os
+import time
 import numpy as np
 import pandas as pd
 import bokeh.plotting as bp
@@ -653,6 +655,175 @@ def select_filters(request, iso_slugs):
     return render(request, "linelist/dofilters.html", c)
 
 
+def _get_jobs_dir():
+    jobs_dir = Path(settings.RESULTS_DIR) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    return jobs_dir
+
+
+def _validate_job_id(job_id):
+    if not isinstance(job_id, str) or not re.fullmatch(r"[0-9]{14}(?:_[0-9]+)?", job_id):
+        raise Http404("Invalid job ID.")
+
+
+def _make_job_id():
+    base = make_decimal_timestamp()
+    jobs_dir = _get_jobs_dir()
+    candidate = base
+    suffix = 1
+    while (jobs_dir / f"{candidate}.json").exists():
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _get_job_file(job_id):
+    _validate_job_id(job_id)
+    return _get_jobs_dir() / f"{job_id}.json"
+
+
+def _write_job_state(job_id, payload):
+    job_file = _get_job_file(job_id)
+    tmp_file = job_file.with_suffix(f".json.{os.getpid()}.{get_ident()}.tmp")
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp_file, job_file)
+
+
+def _read_job_state(job_id):
+    job_file = _get_job_file(job_id)
+    if not job_file.exists():
+        raise Http404("Calculation job not found.")
+    with open(job_file, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _cleanup_old_jobs(max_age_seconds=86400):
+    try:
+        jobs_dir = _get_jobs_dir()
+        cutoff = time.time() - max_age_seconds
+        for p in jobs_dir.iterdir():
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+    except Exception:
+        logger.debug("Job cleanup skipped", exc_info=True)
+
+
+def _build_viewspec_context(
+    *,
+    bokeh_html,
+    isos,
+    nlines,
+    Smin,
+    T,
+    numin,
+    numax,
+    wvmin,
+    wvmax,
+    archive_name,
+    archive_size,
+    select_by_wavelength,
+):
+    return {
+        "bokeh_html": bokeh_html,
+        "isos": isos,
+        "nlines": f"{int(nlines):,}",
+        "Smin": Smin,
+        "T": int(T),
+        "numin": f"{float(numin):.6f}",
+        "numax": f"{float(numax):.6f}",
+        "wvmin": f"{float(wvmin):.6f}" if select_by_wavelength and wvmin is not None else None,
+        "wvmax": f"{float(wvmax):.6f}" if select_by_wavelength and wvmax is not None else None,
+        "archive_name": archive_name,
+        "archive_size": archive_size,
+        "select_by_wavelength": select_by_wavelength,
+    }
+
+
+def _run_calc_job(
+    job_id,
+    *,
+    iso_slugs,
+    iso_specs,
+    iso_formula_html_by_slug,
+    numin,
+    numax,
+    T,
+    Smin,
+    select_by_wavelength,
+    wvmin,
+    wvmax,
+    result_range_kind,
+    result_range_min,
+    result_range_max,
+    accepted_download_count,
+):
+    try:
+        _write_job_state(job_id, {"status": "running", "started_at": time.time()})
+        archive_name, archive_size, output_files, nlines, Smax = calc_spec(
+            numin,
+            numax,
+            T,
+            Smin,
+            [],
+            result_range_kind,
+            result_range_min,
+            result_range_max,
+            iso_specs=iso_specs,
+        )
+        bokeh_html = get_bokeh_html(
+            iso_slugs,
+            numin,
+            numax,
+            Smax,
+            Smin,
+            output_files,
+            select_by_wavelength,
+            T,
+            Path(archive_name).stem,
+            result_range_kind,
+            result_range_min,
+            result_range_max,
+            iso_formula_html_by_slug=iso_formula_html_by_slug,
+        )
+        bokeh_filename = f"{job_id}_bokeh.html"
+        bokeh_path = _get_jobs_dir() / bokeh_filename
+        tmp_bokeh = bokeh_path.with_suffix(f".html.{os.getpid()}.{get_ident()}.tmp")
+        with open(tmp_bokeh, "w", encoding="utf-8") as f:
+            f.write(bokeh_html)
+        os.replace(tmp_bokeh, bokeh_path)
+
+        _write_job_state(
+            job_id,
+            {
+                "status": "done",
+                "iso_slugs": iso_slugs,
+                "numin": numin,
+                "numax": numax,
+                "wvmin": wvmin,
+                "wvmax": wvmax,
+                "T": T,
+                "Smin": Smin,
+                "select_by_wavelength": select_by_wavelength,
+                "archive_name": archive_name,
+                "archive_size": archive_size,
+                "output_files": output_files,
+                "nlines": int(nlines),
+                "Smax": float(Smax),
+                "accepted_download_count": accepted_download_count,
+                "bokeh_filename": bokeh_filename,
+            },
+        )
+    except Exception as exc:
+        logger.exception("Background calculation failed for job %s", job_id)
+        try:
+            _write_job_state(job_id, {"status": "error", "error": str(exc)})
+        except Exception:
+            logger.exception("Failed to write error state for job %s", job_id)
+    finally:
+        close_old_connections()
+
+
 def get_data(request):
     if not request.GET:
         raise Http404
@@ -676,6 +847,8 @@ def get_data(request):
     except MultiValueDictKeyError:
         select_by_wavelength = True
 
+    wvmin = None
+    wvmax = None
     if not select_by_wavelength:
         if isinstance(numin, str):
             numin = numin.replace('≥', '').replace('≤', '').strip()
@@ -746,56 +919,171 @@ def get_data(request):
         result_range_min = numin
         result_range_max = numax
 
-    archive_name, archive_size, output_files, nlines, Smax = calc_spec(
-        numin,
-        numax,
-        T,
-        Smin,
-        isos,
-        result_range_kind,
-        result_range_min,
-        result_range_max,
+    if request.GET.get("sync") == "1":
+        archive_name, archive_size, output_files, nlines, Smax = calc_spec(
+            numin,
+            numax,
+            T,
+            Smin,
+            isos,
+            result_range_kind,
+            result_range_min,
+            result_range_max,
+        )
+
+        counted_archives = request.session.get("counted_archives", {})
+        if not isinstance(counted_archives, dict):
+            counted_archives = {}
+        counted_archives[archive_name] = accepted_download_count
+        request.session["counted_archives"] = counted_archives
+
+        request.session["iso_slugs"] = iso_slugs
+        request.session["output_files"] = output_files
+        request.session["numax"] = numax
+
+        bokeh_html = get_bokeh_html(
+            iso_slugs,
+            numin,
+            numax,
+            Smax,
+            Smin,
+            output_files,
+            select_by_wavelength,
+            T,
+            Path(archive_name).stem,
+            result_range_kind,
+            result_range_min,
+            result_range_max,
+        )
+
+        c = _build_viewspec_context(
+            bokeh_html=bokeh_html,
+            isos=isos,
+            nlines=nlines,
+            Smin=Smin,
+            T=T,
+            numin=numin,
+            numax=numax,
+            wvmin=wvmin,
+            wvmax=wvmax,
+            archive_name=archive_name,
+            archive_size=archive_size,
+            select_by_wavelength=select_by_wavelength,
+        )
+        return render(request, "linelist/viewspec.html", c)
+
+    _cleanup_old_jobs()
+    T_ref = 296
+    iso_specs = []
+    for iso in isos:
+        hrmeta = HRMeta.objects.get(isotopologue=iso)
+        iso_specs.append((
+            iso.slug,
+            hrmeta.data_filename,
+            hrmeta.get_Q(T),
+            hrmeta.get_Q(T_ref),
+        ))
+
+    iso_formula_html_by_slug = get_isotopologue_formula_html_by_slug(iso_slugs)
+
+    job_id = _make_job_id()
+    _write_job_state(job_id, {"status": "pending", "created_at": time.time()})
+
+    worker = Thread(
+        target=_run_calc_job,
+        args=(job_id,),
+        kwargs={
+            "iso_slugs": iso_slugs,
+            "iso_specs": iso_specs,
+            "iso_formula_html_by_slug": iso_formula_html_by_slug,
+            "numin": numin,
+            "numax": numax,
+            "T": T,
+            "Smin": Smin,
+            "select_by_wavelength": select_by_wavelength,
+            "wvmin": wvmin,
+            "wvmax": wvmax,
+            "result_range_kind": result_range_kind,
+            "result_range_min": result_range_min,
+            "result_range_max": result_range_max,
+            "accepted_download_count": accepted_download_count,
+        },
+        daemon=True,
     )
+    worker.start()
+
+    return render(
+        request,
+        "linelist/calculating.html",
+        {
+            "job_id": job_id,
+            "isos": isos,
+            "T": int(T),
+            "numin": f"{numin:.6f}",
+            "numax": f"{numax:.6f}",
+            "Smin": Smin,
+        },
+    )
+
+
+def job_status(request, job_id):
+    state = _read_job_state(job_id)
+    payload = {"status": state.get("status", "pending")}
+    if payload["status"] == "error":
+        payload["error"] = state.get("error", "Calculation failed.")
+    response = JsonResponse(payload)
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
+
+def job_result(request, job_id):
+    state = _read_job_state(job_id)
+    status = state.get("status")
+    if status in ("pending", "running"):
+        return render(request, "linelist/calculating.html", {"job_id": job_id})
+    if status == "error":
+        return render(
+            request,
+            "linelist/calculating.html",
+            {"job_id": job_id, "initial_error": state.get("error", "Calculation failed.")},
+            status=500,
+        )
+
+    iso_slugs = state["iso_slugs"]
+    isos = Isotopologue.objects.filter(slug__in=iso_slugs)
+    archive_name = state["archive_name"]
+    output_files = state["output_files"]
 
     counted_archives = request.session.get("counted_archives", {})
     if not isinstance(counted_archives, dict):
         counted_archives = {}
-    counted_archives[archive_name] = accepted_download_count
+    counted_archives[archive_name] = state.get("accepted_download_count", max(1, len(iso_slugs)))
     request.session["counted_archives"] = counted_archives
 
     request.session["iso_slugs"] = iso_slugs
     request.session["output_files"] = output_files
-    request.session["numax"] = numax
+    request.session["numax"] = state["numax"]
 
-    bokeh_html = get_bokeh_html(
-        iso_slugs,
-        numin,
-        numax,
-        Smax,
-        Smin,
-        output_files,
-        select_by_wavelength,
-        T,
-        Path(archive_name).stem,
-        result_range_kind,
-        result_range_min,
-        result_range_max,
+    bokeh_path = _get_jobs_dir() / state["bokeh_filename"]
+    if not bokeh_path.exists():
+        raise Http404("Plot output not found.")
+    with open(bokeh_path, "r", encoding="utf-8") as f:
+        bokeh_html = f.read()
+
+    c = _build_viewspec_context(
+        bokeh_html=bokeh_html,
+        isos=isos,
+        nlines=state["nlines"],
+        Smin=state["Smin"],
+        T=state["T"],
+        numin=state["numin"],
+        numax=state["numax"],
+        wvmin=state.get("wvmin"),
+        wvmax=state.get("wvmax"),
+        archive_name=archive_name,
+        archive_size=state["archive_size"],
+        select_by_wavelength=state["select_by_wavelength"],
     )
-
-    c = {
-        "bokeh_html": bokeh_html,
-        "isos": isos,
-        "nlines": f"{nlines:,}",
-        "Smin": Smin,
-        "T": int(T),
-        "numin": f"{numin:.6f}",
-        "numax": f"{numax:.6f}",
-        "wvmin": f"{wvmin:.6f}" if select_by_wavelength else None,
-        "wvmax": f"{wvmax:.6f}" if select_by_wavelength else None,
-        "archive_name": archive_name,
-        "archive_size": archive_size,
-        "select_by_wavelength": select_by_wavelength,
-    }
     return render(request, "linelist/viewspec.html", c)
 
 
@@ -828,10 +1116,59 @@ def ajax_data(request):
     if numax is None:
         numax = request.session["numax"]
     numax = float(numax)
+    if numin > numax:
+        numin, numax = numax, numin
 
+    mode = request.GET.get("mode", "top")
     output_files = request.session.get("output_files", {})
     iso_slugs = request.session.get("iso_slugs", [])
-    
+
+    if mode == "scatter":
+        isos_payload = {}
+        for iso_slug in iso_slugs:
+            if iso_slug in output_files:
+                file_path = settings.RESULTS_DIR / output_files[iso_slug]
+                if file_path.exists():
+                    df = read_result_plot_data(file_path, numin, numax, sort=False)
+                    n_points = len(df)
+                    if n_points <= FULL_SCATTER_FORCE_LIMIT:
+                        df = df.sort_values("nu")
+                        isos_payload[iso_slug] = {
+                            "full_available": True,
+                            "count": n_points,
+                            "nu": df["nu"].tolist(),
+                            "y": df["S"].tolist(),
+                        }
+                    else:
+                        isos_payload[iso_slug] = {
+                            "full_available": False,
+                            "count": n_points,
+                            "nu": [],
+                            "y": [],
+                        }
+                else:
+                    isos_payload[iso_slug] = {
+                        "full_available": True,
+                        "count": 0,
+                        "nu": [],
+                        "y": [],
+                    }
+            else:
+                isos_payload[iso_slug] = {
+                    "full_available": True,
+                    "count": 0,
+                    "nu": [],
+                    "y": [],
+                }
+        response = JsonResponse({
+            "numin": numin,
+            "numax": numax,
+            "limit": FULL_SCATTER_FORCE_LIMIT,
+            "isos": isos_payload,
+        })
+        response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        return response
+
     data = {}
     colors = get_plot_colors(len(iso_slugs))
     for idx, iso_slug in enumerate(iso_slugs):
@@ -839,7 +1176,7 @@ def ajax_data(request):
         if iso_slug in output_files:
             file_path = settings.RESULTS_DIR / output_files[iso_slug]
             if file_path.exists():
-                df = read_result_plot_data(file_path, numin, numax)
+                df = read_result_plot_data(file_path, numin, numax, sort=False)
                 n_iso = max(1, len(iso_slugs))
                 max_points_per_iso = min(
                     MAX_POINTS_PER_ISO,
@@ -876,17 +1213,32 @@ def reduce_for_plot(df, x_col="nu", y_col="S", max_points=50000, top_k=3):
         return df.sort_values(x_col)
 
     n_bins = max(1, max_points // top_k)
+    x = df[x_col].to_numpy(dtype=np.float64, copy=False)
+    y = df[y_col].to_numpy(dtype=np.float64, copy=False)
 
-    x_min = df[x_col].min()
-    x_max = df[x_col].max()
+    x_min = float(x.min())
+    x_max = float(x.max())
 
     if x_min == x_max:
         return df.sort_values(x_col).head(max_points)
 
+    if top_k == 1:
+        # Fast O(N) path: find the single highest-y point per bin without sorting all rows.
+        bin_idx = np.floor((x - x_min) * (n_bins / (x_max - x_min))).astype(np.int64)
+        np.clip(bin_idx, 0, n_bins - 1, out=bin_idx)
+
+        bin_max = np.full(n_bins, -np.inf, dtype=np.float64)
+        np.maximum.at(bin_max, bin_idx, y)
+        candidates = np.flatnonzero(y == bin_max[bin_idx])
+        _, first_pos = np.unique(bin_idx[candidates], return_index=True)
+        chosen = candidates[first_pos]
+        chosen = chosen[np.argsort(x[chosen])]
+        return pd.DataFrame({x_col: x[chosen], y_col: y[chosen]})
+
     bins = np.linspace(x_min, x_max, n_bins + 1)
 
     df = df.copy()
-    df["_bin"] = np.digitize(df[x_col], bins)
+    df["_bin"] = np.digitize(x, bins)
 
     df_plot = (
         df.sort_values(y_col, ascending=False)
@@ -902,7 +1254,7 @@ def get_result_parquet_path(csv_path):
     return Path(csv_path).with_suffix(".parquet")
 
 
-def read_result_plot_data(csv_path, numin=None, numax=None):
+def read_result_plot_data(csv_path, numin=None, numax=None, sort=True):
     parquet_path = get_result_parquet_path(csv_path)
     filters = None
     if numin is not None and numax is not None:
@@ -922,7 +1274,10 @@ def read_result_plot_data(csv_path, numin=None, numax=None):
 
     if numin is not None and numax is not None:
         df = df[(df["nu"] >= numin) & (df["nu"] <= numax)]
-    return df[["nu", "S"]].dropna().sort_values("nu")
+    df = df[["nu", "S"]].dropna()
+    if sort:
+        df = df.sort_values("nu")
+    return df
 
 
 def get_bokeh_html(
@@ -938,6 +1293,7 @@ def get_bokeh_html(
     range_kind="wn",
     range_min=None,
     range_max=None,
+    iso_formula_html_by_slug=None,
 ):
     curdoc().theme = 'caliber'
     request_numin = float(numin)
@@ -983,7 +1339,7 @@ def get_bokeh_html(
         if output_files and iso_slug in output_files:
             file_path = settings.RESULTS_DIR / output_files[iso_slug]
             if file_path.exists():
-                df_full = read_result_plot_data(file_path, numin, numax)
+                df_full = read_result_plot_data(file_path, numin, numax, sort=False)
                 n_iso = max(1, len(iso_slugs))
                 max_points_per_iso = min(
                     MAX_POINTS_PER_ISO,
@@ -1006,6 +1362,7 @@ def get_bokeh_html(
                 wv_nm_data = (1e7 / df["nu"]).tolist()
                 wv_um_data = (1e4 / df["nu"]).tolist()
                 if len(df_full) <= FULL_SCATTER_FORCE_LIMIT:
+                    df_full = df_full.sort_values("nu")
                     full_nu_data = df_full["nu"].tolist()
                     full_y_data = df_full["S"].tolist()
                     full_wv_nm_data = (1e7 / df_full["nu"]).tolist()
@@ -1247,7 +1604,8 @@ def get_bokeh_html(
     fig_lin, top_axis_lin, segments_lin, circles_lin, segments_by_iso_lin, circles_by_iso_lin, save_tool_lin = make_fig("linear")
     fig_lin.visible = False
 
-    iso_formula_html_by_slug = get_isotopologue_formula_html_by_slug(iso_slugs)
+    if iso_formula_html_by_slug is None:
+        iso_formula_html_by_slug = get_isotopologue_formula_html_by_slug(iso_slugs)
     top_legend_log = Div(
         text=make_html_plot_legend(iso_slugs, iso_formula_html_by_slug, color_list, "stick"),
         sizing_mode="stretch_width",
@@ -1369,9 +1727,9 @@ def get_bokeh_html(
         text=(
             "<div style='padding:8px 10px;border-radius:6px;background:#fff3cd;"
             "color:#664d03;border:1px solid #ffecb5;font-size:14px;'>"
-            f"Full scatter draws all available points up to {FULL_SCATTER_FORCE_LIMIT:,} points per isotopologue. "
-            f"Above {FULL_SCATTER_POINT_LIMIT:,} points per isotopologue it may render slowly; "
-            f"above {FULL_SCATTER_FORCE_LIMIT:,}, that isotopologue is shown with Top-K instead. "
+            f"Full scatter draws all available points up to {FULL_SCATTER_FORCE_LIMIT:,} points per isotopologue.\n"
+            f"Above {FULL_SCATTER_POINT_LIMIT:,} points per isotopologue it may render slowly.\n"
+            f"Above {FULL_SCATTER_FORCE_LIMIT:,}, that isotopologue is shown with Top-K instead."
             "Zoom to a smaller range for true full scatter."
             "</div>"
         ),
@@ -1417,12 +1775,22 @@ def get_bokeh_html(
         layer_order_source=layer_order_source,
     ), code=""))
 
+    ajax_url = reverse("linelist:ajax_data")
+    zoom_state_source = ColumnDataSource(data=dict(
+        dynamic_ready=[bool(flag) for flag in full_available_flags],
+        dynamic_counts=[int(c) for c in full_counts],
+    ))
+
     mode_focus_callback = CustomJS(args=dict(
         sources=all_sources,
         top_sources=top_sources,
         full_sources=full_sources,
         full_available_flags=full_available_flags,
         full_counts=full_counts,
+        zoom_state_source=zoom_state_source,
+        shared_xr=shared_x_range,
+        ajax_url=ajax_url,
+        iso_slugs=iso_slugs,
         fig_log=fig_log,
         fig_lin=fig_lin,
         x_unit_source=x_unit_source,
@@ -1455,90 +1823,201 @@ def get_bokeh_html(
         const isFullScatter = mode.startsWith("Full Scatter");
         const focus = focus_source.data.value[0];
         const layerOrderTopFirst = layer_order_source.data.order || renderer_slugs.map((_, index) => index);
-        let blocked = false;
+        const dynamicReady = zoom_state_source.data.dynamic_ready;
+        const dynamicCounts = zoom_state_source.data.dynamic_counts;
+        const needsDynamicFetch = isFullScatter && full_available_flags.some((flag) => flag !== true);
 
-        for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
-            const source = sources[sourceIndex];
-            const d = source.data;
-            const useFull = isFullScatter && full_available_flags[sourceIndex] === true;
-            if (isFullScatter && full_counts[sourceIndex] > full_limit) {
-                blocked = true;
+        const defaultWarningHtml =
+            "<div style='padding:8px 10px;border-radius:6px;background:#fff3cd;" +
+            "color:#664d03;border:1px solid #ffecb5;font-size:14px;'>" +
+            "Full scatter draws all available points up to " + full_force_limit.toLocaleString() + " points per isotopologue.<br>" +
+            "Above " + full_limit.toLocaleString() + " points per isotopologue it may render slowly. " +
+            "Above " + full_force_limit.toLocaleString() + ", that isotopologue is shown with Top-K instead.<br>" +
+            "Zoom to a smaller range for true full scatter." +
+            "</div>";
+
+        function applyRendererStyles() {
+            let blocked = false;
+            for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+                const count = dynamicCounts[sourceIndex] || 0;
+                if (isFullScatter && (count > full_limit || dynamicReady[sourceIndex] !== true)) {
+                    blocked = true;
+                }
+            }
+            full_warning.text = defaultWarningHtml;
+            full_warning.visible = blocked && isFullScatter;
+
+            let saveFilename = isFullScatter ? filename_wn_scatter : filename_wn_stick;
+            if (unit.includes("nm")) {
+                saveFilename = isFullScatter ? filename_nm_scatter : filename_nm_stick;
+            } else if (unit.includes("μm")) {
+                saveFilename = isFullScatter ? filename_um_scatter : filename_um_stick;
+            }
+            save_tool_log.filename = saveFilename;
+            save_tool_lin.filename = saveFilename;
+
+            top_legend_log.visible = mode === "Top-K Stick Spectra";
+            full_legend_log.visible = isFullScatter;
+
+            const allSegments = segments_log.concat(segments_lin);
+            const allCircles = circles_log.concat(circles_lin);
+            for (let i = 0; i < allSegments.length; i++) {
+                const orderIndex = i % renderer_slugs.length;
+                const slug = renderer_slugs[orderIndex];
+                const sourceIndex = renderer_indices[orderIndex];
+                const fallbackTop = isFullScatter && dynamicReady[sourceIndex] !== true;
+                const isFocused = focus === "All" || focus === slug;
+                allSegments[i].glyph.line_alpha = (mode === "Top-K Stick Spectra" || fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
+                allCircles[i].glyph.fill_alpha = (isFullScatter && !fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
+                allCircles[i].glyph.line_alpha = (isFullScatter && !fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
+                allSegments[i].glyph.change.emit();
+                allCircles[i].glyph.change.emit();
             }
 
-            const sourceData = useFull ? full_sources[sourceIndex].data : top_sources[sourceIndex].data;
-            d['nu'] = sourceData['nu'].slice();
-            d['y'] = sourceData['y'].slice();
-            d['wv_nm'] = sourceData['wv_nm'].slice();
-            d['wv_um'] = sourceData['wv_um'].slice();
-            d['y0_log'] = Array(d['y'].length).fill(log_baseline);
-            d['y0_lin'] = Array(d['y'].length).fill(0);
+            function applyFocusLayer(fig, segments, circles) {
+                const dataRenderers = segments.concat(circles);
+                const kept = fig.renderers.filter((renderer) => !dataRenderers.includes(renderer));
+                const order = layerOrderTopFirst.slice().reverse();
+                if (focus !== "All") {
+                    const focusIndex = renderer_slugs.indexOf(focus);
+                    if (focusIndex >= 0) {
+                        const currentIndex = order.indexOf(focusIndex);
+                        if (currentIndex >= 0) {
+                            order.splice(currentIndex, 1);
+                        }
+                        order.push(focusIndex);
+                    }
+                }
+                for (const idx of order) {
+                    kept.push(segments[idx]);
+                    kept.push(circles[idx]);
+                }
+                fig.renderers = kept;
+                fig.change.emit();
+            }
 
+            applyFocusLayer(fig_log, segments_log, circles_log);
+            applyFocusLayer(fig_lin, segments_lin, circles_lin);
+        }
+
+        function setSourceFromArrays(source, nuArr, yArr, wvNmArr, wvUmArr) {
+            const d = source.data;
+            d['nu'] = nuArr;
+            d['y'] = yArr;
+            d['wv_nm'] = wvNmArr;
+            d['wv_um'] = wvUmArr;
+            d['y0_log'] = Array(yArr.length).fill(log_baseline);
+            d['y0_lin'] = Array(yArr.length).fill(0);
             if (unit.startsWith("Wavenumber")) {
-                d['x'] = d['nu'].slice();
+                d['x'] = nuArr.slice();
             } else if (unit.includes("nm")) {
-                d['x'] = d['wv_nm'].slice();
+                d['x'] = wvNmArr.slice();
             } else {
-                d['x'] = d['wv_um'].slice();
+                d['x'] = wvUmArr.slice();
             }
             source.change.emit();
         }
 
-        full_warning.visible = blocked && isFullScatter;
-        let saveFilename = isFullScatter ? filename_wn_scatter : filename_wn_stick;
+        for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+            const useStaticFull = isFullScatter && full_available_flags[sourceIndex] === true;
+            if (!isFullScatter) {
+                dynamicReady[sourceIndex] = full_available_flags[sourceIndex] === true;
+                dynamicCounts[sourceIndex] = full_counts[sourceIndex];
+                const sd = top_sources[sourceIndex].data;
+                setSourceFromArrays(sources[sourceIndex], sd['nu'].slice(), sd['y'].slice(), sd['wv_nm'].slice(), sd['wv_um'].slice());
+            } else if (useStaticFull) {
+                dynamicReady[sourceIndex] = true;
+                dynamicCounts[sourceIndex] = full_counts[sourceIndex];
+                const sd = full_sources[sourceIndex].data;
+                setSourceFromArrays(sources[sourceIndex], sd['nu'].slice(), sd['y'].slice(), sd['wv_nm'].slice(), sd['wv_um'].slice());
+            }
+        }
+
+        applyRendererStyles();
+
+        if (!needsDynamicFetch) {
+            if (!isFullScatter) {
+                window._exomolhrLastScatterKey = null;
+            }
+            if (window._exomolhrZoomTimer) {
+                clearTimeout(window._exomolhrZoomTimer);
+                window._exomolhrZoomTimer = null;
+            }
+            return;
+        }
+
+        const lo = Math.min(shared_xr.start, shared_xr.end);
+        const hi = Math.max(shared_xr.start, shared_xr.end);
+        let reqNumin = lo;
+        let reqNumax = hi;
         if (unit.includes("nm")) {
-            saveFilename = isFullScatter ? filename_nm_scatter : filename_nm_stick;
+            reqNumin = hi > 0 ? 1e7 / hi : 0;
+            reqNumax = lo > 0 ? 1e7 / lo : 1e9;
         } else if (unit.includes("μm")) {
-            saveFilename = isFullScatter ? filename_um_scatter : filename_um_stick;
+            reqNumin = hi > 0 ? 1e4 / hi : 0;
+            reqNumax = lo > 0 ? 1e4 / lo : 1e9;
         }
-        save_tool_log.filename = saveFilename;
-        save_tool_lin.filename = saveFilename;
-
-        top_legend_log.visible = mode === "Top-K Stick Spectra";
-        full_legend_log.visible = isFullScatter;
-
-        const allSegments = segments_log.concat(segments_lin);
-        const allCircles = circles_log.concat(circles_lin);
-        for (let i = 0; i < allSegments.length; i++) {
-            const orderIndex = i % renderer_slugs.length;
-            const slug = renderer_slugs[orderIndex];
-            const sourceIndex = renderer_indices[orderIndex];
-            const fallbackTop = isFullScatter && full_available_flags[sourceIndex] !== true;
-            const isFocused = focus === "All" || focus === slug;
-            allSegments[i].glyph.line_alpha = (mode === "Top-K Stick Spectra" || fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
-            allCircles[i].glyph.fill_alpha = (isFullScatter && !fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
-            allCircles[i].glyph.line_alpha = (isFullScatter && !fallbackTop) ? (isFocused ? 0.55 : 0.02) : 0.0;
-            allSegments[i].glyph.change.emit();
-            allCircles[i].glyph.change.emit();
+        const rangeKey = reqNumin.toFixed(6) + ":" + reqNumax.toFixed(6) + ":" + unit;
+        if (window._exomolhrLastScatterKey === rangeKey && cb_obj !== shared_xr) {
+            return;
         }
 
-        function applyFocusLayer(fig, segments, circles) {
-            const dataRenderers = segments.concat(circles);
-            const kept = fig.renderers.filter((renderer) => !dataRenderers.includes(renderer));
-            const order = layerOrderTopFirst.slice().reverse();
-            if (focus !== "All") {
-                const focusIndex = renderer_slugs.indexOf(focus);
-                if (focusIndex >= 0) {
-                    const currentIndex = order.indexOf(focusIndex);
-                    if (currentIndex >= 0) {
-                        order.splice(currentIndex, 1);
+        if (window._exomolhrZoomTimer) {
+            clearTimeout(window._exomolhrZoomTimer);
+        }
+        window._exomolhrZoomTimer = setTimeout(function() {
+            const reqId = (window._exomolhrScatterReqId || 0) + 1;
+            window._exomolhrScatterReqId = reqId;
+            full_warning.text =
+                "<div style='padding:8px 10px;border-radius:6px;background:#e7f3ff;" +
+                "color:#084298;border:1px solid #b6d4fe;font-size:14px;'>" +
+                "Loading full scatter points for zoomed range..." +
+                "</div>";
+            full_warning.visible = true;
+
+            const queryUrl = ajax_url + "?mode=scatter&numin=" + encodeURIComponent(reqNumin) + "&numax=" + encodeURIComponent(reqNumax);
+            fetch(queryUrl, { cache: "no-store", credentials: "same-origin" })
+                .then((resp) => {
+                    if (!resp.ok) throw new Error("HTTP " + resp.status);
+                    return resp.json();
+                })
+                .then((payload) => {
+                    if (window._exomolhrScatterReqId !== reqId) return;
+                    if (!plot_mode_source.data.value[0].startsWith("Full Scatter")) return;
+                    window._exomolhrLastScatterKey = rangeKey;
+                    const isosMap = payload.isos || {};
+                    for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+                        if (full_available_flags[sourceIndex] === true) continue;
+                        const slug = iso_slugs[sourceIndex];
+                        const info = isosMap[slug];
+                        if (info && info.full_available === true) {
+                            const nuArr = info.nu || [];
+                            const yArr = info.y || [];
+                            const wvNmArr = nuArr.map((v) => v > 0 ? 1e7 / v : 0);
+                            const wvUmArr = nuArr.map((v) => v > 0 ? 1e4 / v : 0);
+                            dynamicReady[sourceIndex] = true;
+                            dynamicCounts[sourceIndex] = info.count || nuArr.length;
+                            setSourceFromArrays(sources[sourceIndex], nuArr, yArr, wvNmArr, wvUmArr);
+                        } else {
+                            dynamicReady[sourceIndex] = false;
+                            dynamicCounts[sourceIndex] = (info && typeof info.count === "number") ? info.count : full_counts[sourceIndex];
+                            const sd = top_sources[sourceIndex].data;
+                            setSourceFromArrays(sources[sourceIndex], sd['nu'].slice(), sd['y'].slice(), sd['wv_nm'].slice(), sd['wv_um'].slice());
+                        }
                     }
-                    order.push(focusIndex);
-                }
-            }
-            for (const idx of order) {
-                kept.push(segments[idx]);
-                kept.push(circles[idx]);
-            }
-            fig.renderers = kept;
-            fig.change.emit();
-        }
-
-        applyFocusLayer(fig_log, segments_log, circles_log);
-        applyFocusLayer(fig_lin, segments_lin, circles_lin);
+                    applyRendererStyles();
+                })
+                .catch(() => {
+                    if (window._exomolhrScatterReqId !== reqId) return;
+                    applyRendererStyles();
+                });
+        }, 250);
     """)
     plot_mode_source.js_on_change('data', mode_focus_callback)
     focus_source.js_on_change('data', mode_focus_callback)
     layer_order_source.js_on_change('data', mode_focus_callback)
+    shared_x_range.js_on_change('start', mode_focus_callback)
+    shared_x_range.js_on_change('end', mode_focus_callback)
 
     # Compose layout
     left_controls = row(x_dropdown, y_dropdown, spacing=12)
@@ -2217,6 +2696,11 @@ def process_iso_worker(
         else:
             df.insert(1, "S", [])
 
+    iso_nlines = len(df)
+    isoSmax = df["S"].max() if iso_nlines > 0 else 0
+    if pd.isna(isoSmax):
+        isoSmax = 0
+
     output_filename = make_result_output_filename(
         filestem,
         iso_slug,
@@ -2227,24 +2711,21 @@ def process_iso_worker(
         Smin,
     )
     output_path = Path(results_dir) / output_filename
-    # Keep S numeric for filtering, statistics, and the Parquet plot cache,
-    # but write the downloadable CSV using the requested Fortran-style format.
-    csv_df = df.copy()
-    csv_df["S"] = csv_df["S"].map(lambda value: f"{float(value):10.4E}")
-    csv_df.to_csv(output_path, index=False)
     try:
         df[["nu", "S"]].to_parquet(get_result_parquet_path(output_path), index=False)
     except Exception:
         logger.exception("Unable to write result Parquet plot cache for %s", output_path)
-    
-    iso_nlines = len(df)
-    isoSmax = df["S"].max() if iso_nlines > 0 else 0
-    if pd.isna(isoSmax):
-        isoSmax = 0
-    
+
+    # Format S using Fortran-style %10.4E in-place after stats and Parquet cache
+    # are computed, avoiding a full DataFrame copy and per-element Python map().
+    if iso_nlines > 0:
+        s_values = df["S"].to_numpy(dtype=np.float64, copy=False).tolist()
+        df["S"] = [f"{v:10.4E}" for v in s_values]
+    df.to_csv(output_path, index=False)
+
     return iso_slug, output_filename, iso_nlines, isoSmax
 
-def calc_spec(numin, numax, T, Smin, isos, range_kind="wn", range_min=None, range_max=None):
+def calc_spec(numin, numax, T, Smin, isos, range_kind="wn", range_min=None, range_max=None, iso_specs=None):
     import concurrent.futures
     filestem = make_decimal_timestamp()
     nlines = 0
@@ -2257,13 +2738,21 @@ def calc_spec(numin, numax, T, Smin, isos, range_kind="wn", range_min=None, rang
         range_max = numax
 
     jobs = []
-    for iso in isos:
-        hrmeta = HRMeta.objects.get(isotopologue=iso)
-        ll_name = settings.DATA_DIR / 'csv' / f"{hrmeta.data_filename}.csv"
-        Q = hrmeta.get_Q(T)
-        Q_ref = hrmeta.get_Q(T_ref)
+    if iso_specs is None:
+        iso_specs = []
+        for iso in isos:
+            hrmeta = HRMeta.objects.get(isotopologue=iso)
+            iso_specs.append((
+                iso.slug,
+                hrmeta.data_filename,
+                hrmeta.get_Q(T),
+                hrmeta.get_Q(T_ref),
+            ))
+
+    for iso_slug, data_filename, Q, Q_ref in iso_specs:
+        ll_name = settings.DATA_DIR / 'csv' / f"{data_filename}.csv"
         jobs.append((
-            iso.slug,
+            iso_slug,
             ll_name,
             Q,
             Q_ref,
