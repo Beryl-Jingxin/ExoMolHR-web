@@ -38,18 +38,18 @@
                 }, 20);
             }, 250);
 
-            document.getElementById("numin").disabled = false;
-            document.getElementById("numax").disabled = false;
-            var wvmin = parseFilterNumber(document.getElementById("wvmin").value);
-            var numax = 1.e7 / wvmin;
-            if (!isFinite(numax)) { numax = ''; }
-            document.getElementById("numax").value = numax === '' ? '' : numax.toFixed(6);
-            var wvmax = parseFilterNumber(document.getElementById("wvmax").value);
-            var numin = 1.e7 / wvmax;
-            if (!isFinite(numin)) { numin = 0; }
-            document.getElementById("numin").value = numin.toFixed(6);
-            document.getElementById("wvmin").disabled = true;
-            document.getElementById("wvmax").disabled = true;
+            document.getElementById("wnmin").disabled = false;
+            document.getElementById("wnmax").disabled = false;
+            var wlmin = parseFilterNumber(document.getElementById("wlmin").value);
+            var wnmax = 1.e7 / wlmin;
+            if (!isFinite(wnmax)) { wnmax = ''; }
+            document.getElementById("wnmax").value = wnmax === '' ? '' : wnmax.toFixed(6);
+            var wlmax = parseFilterNumber(document.getElementById("wlmax").value);
+            var wnmin = 1.e7 / wlmax;
+            if (!isFinite(wnmin)) { wnmin = 0; }
+            document.getElementById("wnmin").value = wnmin.toFixed(6);
+            document.getElementById("wlmin").disabled = true;
+            document.getElementById("wlmax").disabled = true;
 
             toggleTrack.classList.remove('active');
             nuLabel.classList.add('active');
@@ -72,18 +72,18 @@
                 }, 20);
             }, 250);
 
-            document.getElementById("wvmin").disabled = false;
-            document.getElementById("wvmax").disabled = false;
-            var numin2 = parseFilterNumber(document.getElementById("numin").value);
-            var wvmax2 = 1.e7 / numin2;
-            if (!isFinite(wvmax2)) { wvmax2 = ''; }
-            document.getElementById("wvmax").value = wvmax2 === '' ? '' : ceilTo6(wvmax2).toFixed(6);
-            var numax2 = parseFilterNumber(document.getElementById("numax").value);
-            var wvmin2 = 1.e7 / numax2;
-            if (!isFinite(wvmin2)) { wvmin2 = 0; }
-            document.getElementById("wvmin").value = floorTo6(wvmin2).toFixed(6);
-            document.getElementById("numin").disabled = true;
-            document.getElementById("numax").disabled = true;
+            document.getElementById("wlmin").disabled = false;
+            document.getElementById("wlmax").disabled = false;
+            var wnmin2 = parseFilterNumber(document.getElementById("wnmin").value);
+            var wlmax2 = 1.e7 / wnmin2;
+            if (!isFinite(wlmax2)) { wlmax2 = ''; }
+            document.getElementById("wlmax").value = wlmax2 === '' ? '' : ceilTo6(wlmax2).toFixed(6);
+            var wnmax2 = parseFilterNumber(document.getElementById("wnmax").value);
+            var wlmin2 = 1.e7 / wnmax2;
+            if (!isFinite(wlmin2)) { wlmin2 = 0; }
+            document.getElementById("wlmin").value = floorTo6(wlmin2).toFixed(6);
+            document.getElementById("wnmin").disabled = true;
+            document.getElementById("wnmax").disabled = true;
 
             toggleTrack.classList.add('active');
             nuLabel.classList.remove('active');
@@ -885,12 +885,12 @@
                     </div>
                     <div class="filter-row">
                         <div class="filter-group">
-                            <label class="filter-label" for="numin"><i>ν</i><sub>min</sub> / cm⁻¹</label>
-                            <input type="text" class="filter-input" id="numin" name="numin" value="≥ {{ global_vmin }}" placeholder="≥ {{ global_vmin }}">
+                            <label class="filter-label" for="wnmin"><i>ν</i><sub>min</sub> / cm⁻¹</label>
+                            <input type="text" class="filter-input" id="wnmin" name="wnmin" value="≥ {{ global_vmin }}" placeholder="≥ {{ global_vmin }}">
                         </div>
                         <div class="filter-group">
-                            <label class="filter-label" for="numax"><i>ν</i><sub>max</sub> / cm⁻¹</label>
-                            <input type="text" class="filter-input" id="numax" name="numax" value="≤ {{ global_vmax }}" placeholder="≤ {{ global_vmax }}">
+                            <label class="filter-label" for="wnmax"><i>ν</i><sub>max</sub> / cm⁻¹</label>
+                            <input type="text" class="filter-input" id="wnmax" name="wnmax" value="≤ {{ global_vmax }}" placeholder="≤ {{ global_vmax }}">
                         </div>
                     </div>
                 </div>
@@ -911,12 +911,12 @@
                     </div>
                     <div class="filter-row">
                         <div class="filter-group">
-                            <label class="filter-label" for="wvmin"><i>λ</i><sub>min</sub> / nm</label>
-                            <input type="text" class="filter-input" id="wvmin" name="wvmin" value="≥ {{ global_wvmin }}" placeholder="≥ {{ global_wvmin }}">
+                            <label class="filter-label" for="wlmin"><i>λ</i><sub>min</sub> / nm</label>
+                            <input type="text" class="filter-input" id="wlmin" name="wlmin" value="≥ {{ global_wlmin }}" placeholder="≥ {{ global_wlmin }}">
                         </div>
                         <div class="filter-group">
-                            <label class="filter-label" for="wvmax"><i>λ</i><sub>max</sub> / nm</label>
-                            <input type="text" class="filter-input" id="wvmax" name="wvmax" value="≤ {{ global_wvmax }}" placeholder="≤ {{ global_wvmax }}">
+                            <label class="filter-label" for="wlmax"><i>λ</i><sub>max</sub> / nm</label>
+                            <input type="text" class="filter-input" id="wlmax" name="wlmax" value="≤ {{ global_wlmax }}" placeholder="≤ {{ global_wlmax }}">
                         </div>
                     </div>
                 </div>
@@ -956,8 +956,8 @@ document.addEventListener("DOMContentLoaded", function() {
     // ===== Global State =====
     var globalVmin = {{ global_vmin }};
     var globalVmax = {{ global_vmax }};
-    var globalWvmin = {{ global_wvmin }};
-    var globalWvmax = {{ global_wvmax }};
+    var globalWvmin = {{ global_wlmin }};
+    var globalWvmax = {{ global_wlmax }};
     var minTmax = {{ min_tmax }};
 
     // Sorting is inherited from the Django queryset order (same as isotopologues page)
@@ -966,8 +966,8 @@ document.addEventListener("DOMContentLoaded", function() {
     var nuSliderMin = document.getElementById('nuSliderMin');
     var nuSliderMax = document.getElementById('nuSliderMax');
     var nuTrackFill = document.getElementById('nuTrackFill');
-    var numinInput = document.getElementById('numin');
-    var numaxInput = document.getElementById('numax');
+    var wnminInput = document.getElementById('wnmin');
+    var wnmaxInput = document.getElementById('wnmax');
 
     function updateNuTrackFill() {
         var min = parseFloat(nuSliderMin.value);
@@ -987,20 +987,20 @@ document.addEventListener("DOMContentLoaded", function() {
         if (parseFloat(nuSliderMin.value) > parseFloat(nuSliderMax.value)) {
             nuSliderMin.value = nuSliderMax.value;
         }
-        numinInput.value = parseFloat(nuSliderMin.value).toFixed(6);
-        numinInput.classList.add('has-input');
+        wnminInput.value = parseFloat(nuSliderMin.value).toFixed(6);
+        wnminInput.classList.add('has-input');
         updateNuTrackFill();
     });
     nuSliderMax.addEventListener('input', function() {
         if (parseFloat(nuSliderMax.value) < parseFloat(nuSliderMin.value)) {
             nuSliderMax.value = nuSliderMin.value;
         }
-        numaxInput.value = parseFloat(nuSliderMax.value).toFixed(6);
-        numaxInput.classList.add('has-input');
+        wnmaxInput.value = parseFloat(nuSliderMax.value).toFixed(6);
+        wnmaxInput.classList.add('has-input');
         updateNuTrackFill();
     });
 
-    numinInput.addEventListener('change', function() {
+    wnminInput.addEventListener('change', function() {
         var val = parseFloat(this.value.replace(/[≥≤]/g, ''));
         if (!isNaN(val)) {
             val = Math.max(parseFloat(nuSliderMin.min), Math.min(val, parseFloat(nuSliderMax.value)));
@@ -1009,7 +1009,7 @@ document.addEventListener("DOMContentLoaded", function() {
             updateNuTrackFill();
         }
     });
-    numaxInput.addEventListener('change', function() {
+    wnmaxInput.addEventListener('change', function() {
         var val = parseFloat(this.value.replace(/[≥≤]/g, ''));
         if (!isNaN(val)) {
             val = Math.min(parseFloat(nuSliderMax.max), Math.max(val, parseFloat(nuSliderMin.value)));
@@ -1026,8 +1026,8 @@ document.addEventListener("DOMContentLoaded", function() {
     var wvSliderMin = document.getElementById('wvSliderMin');
     var wvSliderMax = document.getElementById('wvSliderMax');
     var wvTrackFill = document.getElementById('wvTrackFill');
-    var wvminInput = document.getElementById('wvmin');
-    var wvmaxInput = document.getElementById('wvmax');
+    var wlminInput = document.getElementById('wlmin');
+    var wlmaxInput = document.getElementById('wlmax');
     var wvBoundsDisplay = document.getElementById('wvBoundsDisplay');
 
     // Wavelength bounds are inverse of wavenumber bounds
@@ -1060,20 +1060,20 @@ document.addEventListener("DOMContentLoaded", function() {
         if (parseFloat(wvSliderMin.value) > parseFloat(wvSliderMax.value)) {
             wvSliderMin.value = wvSliderMax.value;
         }
-        wvminInput.value = parseFloat(wvSliderMin.value).toFixed(6);
-        wvminInput.classList.add('has-input');
+        wlminInput.value = parseFloat(wvSliderMin.value).toFixed(6);
+        wlminInput.classList.add('has-input');
         updateWvTrackFill();
     });
     wvSliderMax.addEventListener('input', function() {
         if (parseFloat(wvSliderMax.value) < parseFloat(wvSliderMin.value)) {
             wvSliderMax.value = wvSliderMin.value;
         }
-        wvmaxInput.value = parseFloat(wvSliderMax.value).toFixed(6);
-        wvmaxInput.classList.add('has-input');
+        wlmaxInput.value = parseFloat(wvSliderMax.value).toFixed(6);
+        wlmaxInput.classList.add('has-input');
         updateWvTrackFill();
     });
 
-    wvminInput.addEventListener('change', function() {
+    wlminInput.addEventListener('change', function() {
         var val = parseFloat(this.value.replace(/[≥≤]/g, ''));
         if (!isNaN(val)) {
             val = Math.max(parseFloat(wvSliderMin.min), Math.min(val, parseFloat(wvSliderMax.value)));
@@ -1082,7 +1082,7 @@ document.addEventListener("DOMContentLoaded", function() {
             updateWvTrackFill();
         }
     });
-    wvmaxInput.addEventListener('change', function() {
+    wlmaxInput.addEventListener('change', function() {
         var val = parseFloat(this.value.replace(/[≥≤]/g, ''));
         if (!isNaN(val)) {
             val = Math.min(parseFloat(wvSliderMax.max), Math.max(val, parseFloat(wvSliderMin.value)));
@@ -1097,14 +1097,14 @@ document.addEventListener("DOMContentLoaded", function() {
     // ===== Expose updateSlidersFromInputs globally =====
     window.updateSlidersFromInputs = function() {
         // After toggle, sync sliders with current input values
-        var nuMinVal = parseFloat(numinInput.value);
-        var nuMaxVal = parseFloat(numaxInput.value);
+        var nuMinVal = parseFloat(wnminInput.value);
+        var nuMaxVal = parseFloat(wnmaxInput.value);
         if (!isNaN(nuMinVal)) nuSliderMin.value = nuMinVal;
         if (!isNaN(nuMaxVal)) nuSliderMax.value = nuMaxVal;
         updateNuTrackFill();
 
-        var wvMinVal = parseFloat(wvminInput.value);
-        var wvMaxVal = parseFloat(wvmaxInput.value);
+        var wvMinVal = parseFloat(wlminInput.value);
+        var wvMaxVal = parseFloat(wlmaxInput.value);
         if (!isNaN(wvMinVal)) wvSliderMin.value = wvMinVal;
         if (!isNaN(wvMaxVal)) wvSliderMax.value = wvMaxVal;
         updateWvTrackFill();
@@ -1124,7 +1124,7 @@ document.addEventListener("DOMContentLoaded", function() {
     // ===== Form Submission Validation =====
     document.getElementById('filterForm').addEventListener('submit', function(e) {
         // Strip out >= and <= characters from inputs before submitting
-        ['numin', 'numax', 'wvmin', 'wvmax'].forEach(function(id) {
+        ['wnmin', 'wnmax', 'wlmin', 'wlmax'].forEach(function(id) {
             var el = document.getElementById(id);
             if (el && el.value) {
                 el.value = el.value.replace(/[≥≤\s]/g, '');
@@ -1174,21 +1174,21 @@ function resetForm() {
 
     var globalVmin = {{ global_vmin }};
     var globalVmax = {{ global_vmax }};
-    var globalWvmin = {{ global_wvmin }};
-    var globalWvmax = {{ global_wvmax }};
+    var globalWvmin = {{ global_wlmin }};
+    var globalWvmax = {{ global_wlmax }};
     var origMinTmax = {{ min_tmax }};
 
     // Reset wavenumber inputs
-    document.getElementById('numin').value = globalVmin.toFixed(6);
-    document.getElementById('numax').value = globalVmax.toFixed(6);
+    document.getElementById('wnmin').value = globalVmin.toFixed(6);
+    document.getElementById('wnmax').value = globalVmax.toFixed(6);
     document.getElementById('nuSliderMin').value = globalVmin;
     document.getElementById('nuSliderMax').value = globalVmax;
 
     // Reset wavelength inputs
     var wvLower = globalWvmin;
     var wvUpper = globalWvmax;
-    document.getElementById('wvmin').value = wvLower.toFixed(6);
-    document.getElementById('wvmax').value = wvUpper.toFixed(6);
+    document.getElementById('wlmin').value = wvLower.toFixed(6);
+    document.getElementById('wlmax').value = wvUpper.toFixed(6);
     document.getElementById('wvSliderMin').value = wvLower.toFixed(6);
     document.getElementById('wvSliderMax').value = wvUpper.toFixed(6);
 

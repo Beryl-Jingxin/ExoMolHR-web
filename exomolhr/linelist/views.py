@@ -641,16 +641,16 @@ def select_filters(request, iso_slugs):
     global_vmax = max(vmax_values) if vmax_values else 100000
 
     # Wavelength bounds (inverse of wavenumber)
-    global_wvmin = floor_to_decimal(1e7 / global_vmax, 6) if global_vmax > 0 else 0
-    global_wvmax = ceil_to_decimal(1e7 / global_vmin, 6) if global_vmin > 0 else 100000
+    global_wlmin = floor_to_decimal(1e7 / global_vmax, 6) if global_vmax > 0 else 0
+    global_wlmax = ceil_to_decimal(1e7 / global_vmin, 6) if global_vmin > 0 else 100000
 
     c = {
         "selected_isos": selected_isos,
         "min_tmax": min_tmax,
         "global_vmin": f"{global_vmin:.6f}",
         "global_vmax": f"{global_vmax:.6f}",
-        "global_wvmin": f"{global_wvmin:.6f}",
-        "global_wvmax": f"{global_wvmax:.6f}",
+        "global_wlmin": f"{global_wlmin:.6f}",
+        "global_wlmax": f"{global_wlmax:.6f}",
     }
     return render(request, "linelist/dofilters.html", c)
 
@@ -844,7 +844,7 @@ def get_data(request):
         return 0.1
 
     try:
-        numin = request.GET['numin']
+        numin = request.GET['wnmin']
         select_by_wavelength = False
     except MultiValueDictKeyError:
         select_by_wavelength = True
@@ -860,14 +860,14 @@ def get_data(request):
         else:
             numin = float(numin)
         try:
-            numax_val = request.GET["numax"]
+            numax_val = request.GET["wnmax"]
             if isinstance(numax_val, str):
                 numax_val = numax_val.replace('≥', '').replace('≤', '').strip()
             numax = float(numax_val)
         except ValueError:
             numax = get_default_numax(isos)
     else:
-        wvmin = request.GET.get('wvmin', '0')
+        wvmin = request.GET.get('wlmin', '0')
         if isinstance(wvmin, str):
             wvmin = wvmin.replace('≥', '').replace('≤', '').strip()
         wvmin = float(wvmin)
@@ -877,7 +877,7 @@ def get_data(request):
         else:
             numax = 1.e7 / wvmin
         try:
-            wvmax_val = request.GET["wvmax"]
+            wvmax_val = request.GET["wlmax"]
             if isinstance(wvmax_val, str):
                 wvmax_val = wvmax_val.replace('≥', '').replace('≤', '').strip()
             wvmax = float(wvmax_val)
@@ -1115,8 +1115,8 @@ def download_archive(request):
 
 
 def ajax_data(request):
-    numin = float(request.GET.get("numin", 0))
-    numax = request.GET.get("numax")
+    numin = float(request.GET.get("wnmin", 0))
+    numax = request.GET.get("wnmax")
     if numax is None:
         numax = request.session["numax"]
     numax = float(numax)
@@ -1165,8 +1165,8 @@ def ajax_data(request):
                     "y": [],
                 }
         response = JsonResponse({
-            "numin": numin,
-            "numax": numax,
+            "wnmin": numin,
+            "wnmax": numax,
             "limit": FULL_SCATTER_FORCE_LIMIT,
             "isos": isos_payload,
         })
@@ -1981,7 +1981,7 @@ def get_bokeh_html(
                 "</div>";
             full_warning.visible = true;
 
-            const queryUrl = ajax_url + "?mode=scatter&numin=" + encodeURIComponent(reqNumin) + "&numax=" + encodeURIComponent(reqNumax);
+            const queryUrl = ajax_url + "?mode=scatter&wnmin=" + encodeURIComponent(reqNumin) + "&wnmax=" + encodeURIComponent(reqNumax);
             fetch(queryUrl, { cache: "no-store", credentials: "same-origin" })
                 .then((resp) => {
                     if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -2573,31 +2573,19 @@ def get_bokeh_html(
     return html
 
 
-def get_cached_parquet_path(csv_path):
-    return settings.DATA_DIR / 'cache' / f"{Path(csv_path).stem}.parquet"
-
-
 def read_linelist_for_calculation(csv_path, numin, numax):
-    parquet_path = get_cached_parquet_path(csv_path)
+    # Keep source field text for export and use numeric wavenumbers to select rows.
+    matches = []
+    with pd.read_csv(csv_path, dtype=str, keep_default_na=False, chunksize=100_000) as chunks:
+        for chunk in chunks:
+            nu = pd.to_numeric(chunk["nu"], errors="coerce")
+            selected = chunk.loc[nu.between(numin, numax)]
+            if not selected.empty:
+                matches.append(selected)
 
-    if parquet_path.exists():
-        try:
-            return pd.read_parquet(
-                parquet_path,
-                filters=[
-                    ("nu", ">=", float(numin)),
-                    ("nu", "<=", float(numax)),
-                ],
-            ).copy()
-        except Exception:
-            logger.exception(
-                "Unable to read Parquet cache %s; falling back to CSV %s",
-                parquet_path,
-                csv_path,
-            )
-
-    df = pd.read_csv(csv_path)
-    return df[(df["nu"] >= numin) & (df["nu"] <= numax)].copy()
+    if matches:
+        return pd.concat(matches, ignore_index=True)
+    return chunk.iloc[:0].copy()
 
 
 def format_smin_for_filename(value):
@@ -2646,12 +2634,12 @@ def process_iso_worker(
     df = read_linelist_for_calculation(ll_name, numin, numax)
 
     if len(df) > 0:
-        nu = df["nu"].to_numpy(dtype=np.float64, copy=False)
-        Epp = df['E"'].to_numpy(dtype=np.float64, copy=False)
+        nu = pd.to_numeric(df["nu"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
+        Epp = pd.to_numeric(df['E"'], errors="coerce").to_numpy(dtype=np.float64, copy=False)
         # Prefer temperature-rescaling from reference intensity S(T_ref).
         # This assumes df["S"] is the reference intensity, normally at 296 K.
         if "S" in df.columns:
-            S_ref = df["S"].to_numpy(dtype=np.float64, copy=False)
+            S_ref = pd.to_numeric(df["S"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
             invT = 1 / T
             invTref = 1 / T_ref
             q_ratio = Q_ref / Q 
@@ -2673,8 +2661,8 @@ def process_iso_worker(
         else:
             # Fallback: if the CSV does not contain S(T_ref), compute from A.
             # This keeps the function robust for older/local files.
-            gp = df["g'"].to_numpy(dtype=np.float64, copy=False)
-            A = df["A"].to_numpy(dtype=np.float64, copy=False)
+            gp = pd.to_numeric(df["g'"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
+            A = pd.to_numeric(df["A"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
             fac = 1 / (8 * np.pi * c)
             abundance = 1
             const = fac / Q
@@ -2718,7 +2706,8 @@ def process_iso_worker(
     )
     output_path = Path(results_dir) / output_filename
     try:
-        df[["nu", "S"]].to_parquet(get_result_parquet_path(output_path), index=False)
+        plot_data = df[["nu", "S"]].assign(nu=pd.to_numeric(df["nu"], errors="coerce"))
+        plot_data.to_parquet(get_result_parquet_path(output_path), index=False)
     except Exception:
         logger.exception("Unable to write result Parquet plot cache for %s", output_path)
 

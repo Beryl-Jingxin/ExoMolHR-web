@@ -96,10 +96,20 @@ class AsyncCalcSpecTests(TestCase):
     def test_process_iso_worker_formats_S_and_writes_parquet(self):
         with override_settings(DATA_DIR=self.data_dir, RESULTS_DIR=self.results_dir, RES_DIR=self.data_dir / "res"):
             csv_path = self.data_dir / "csv" / "CO__12C-16O__Li2015.csv"
+            source = pd.DataFrame({
+                "nu": ["  100.000000", "  100.000000", "  100.000000", "  500.000000"],
+                "S": ["1.2345E-20", "2.3456E-21", "5.0000E-35", "9.0000E-20"],
+                'E"': ["   10.000000", "   20.000000", "   30.000000", "   40.000000"],
+                "A": ["1.2000E-03", "2.3000E-03", "3.4000E-03", "4.5000E-03"],
+                "J'": ["   1.0", "   2.0", "   3.0", "   4.0"],
+                'label"': ["  NA", "  a,b", "", "  x"],
+                "optional": ["NA", "", "", ""],
+            })
+            source.to_csv(csv_path, index=False)
             slug, out_name, nlines, smax = process_iso_worker(
                 "12C-16O",
                 csv_path,
-                100.0,
+                50.0,
                 100.0,
                 50.0,
                 400.0,
@@ -114,18 +124,33 @@ class AsyncCalcSpecTests(TestCase):
             )
             self.assertEqual(slug, "12C-16O")
             self.assertEqual(nlines, 2)
-            self.assertAlmostEqual(float(smax), 1.2345e-20)
+            self.assertAlmostEqual(float(smax) / 1e-20, 2.469)
 
-            out_csv = pd.read_csv(self.results_dir / out_name, dtype={"S": str})
-            self.assertEqual(out_csv["S"].tolist(), ["1.2345E-20", "2.3456E-21"])
-            self.assertTrue((self.results_dir / out_name).with_suffix(".parquet").exists())
+            output_path = self.results_dir / out_name
+            out_csv = pd.read_csv(output_path, dtype=str, keep_default_na=False)
+            expected = source.iloc[:2].assign(S=["2.4690E-20", "4.6912E-21"])
+            pd.testing.assert_frame_equal(out_csv, expected)
+
+            plot_data = pd.read_parquet(output_path.with_suffix(".parquet"))
+            self.assertEqual(plot_data["nu"].tolist(), [100.0, 100.0])
+
+    def test_get_data_accepts_wavelength_bounds(self):
+        with override_settings(DATA_DIR=self.data_dir, RESULTS_DIR=self.results_dir, RES_DIR=self.data_dir / "res"):
+            response = self.client.get(
+                reverse("linelist:get_data"),
+                {"iso": "12C-16O", "wlmin": "50000", "wlmax": "100000", "T": "296", "Smin": "1e-30", "sync": "1"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.context["nlines"], "2")
+            self.assertEqual(response.context["wvmin"], "50000.000000")
+            self.assertEqual(response.context["wvmax"], "100000.000000")
 
     def test_async_get_data_polling_and_result_flow(self):
         with override_settings(DATA_DIR=self.data_dir, RESULTS_DIR=self.results_dir, RES_DIR=self.data_dir / "res"):
             client = Client()
             resp = client.get(
                 reverse("linelist:get_data"),
-                {"iso": "12C-16O", "numin": "50", "numax": "400", "T": "296", "Smin": "1e-30"},
+                {"iso": "12C-16O", "wnmin": "50", "wnmax": "400", "T": "296", "Smin": "1e-30"},
             )
             self.assertEqual(resp.status_code, 200)
             self.assertTemplateUsed(resp, "linelist/calculating.html")
@@ -149,7 +174,7 @@ class AsyncCalcSpecTests(TestCase):
             self.assertEqual(result_resp.context["nlines"], "2")
 
             # Verify ajax_data works with the session populated by job_result
-            ajax_resp = client.get(reverse("linelist:ajax_data"), {"numin": "50", "numax": "400"})
+            ajax_resp = client.get(reverse("linelist:ajax_data"), {"wnmin": "50", "wnmax": "400"})
             self.assertEqual(ajax_resp.status_code, 200)
             ajax_json = ajax_resp.json()
             self.assertEqual(len(ajax_json["x__12C-16O"]), 2)
@@ -157,7 +182,7 @@ class AsyncCalcSpecTests(TestCase):
             # Verify ajax_data mode=scatter returns full zoomed points
             scatter_resp = client.get(
                 reverse("linelist:ajax_data"),
-                {"mode": "scatter", "numin": "50", "numax": "150"},
+                {"mode": "scatter", "wnmin": "50", "wnmax": "150"},
             )
             self.assertEqual(scatter_resp.status_code, 200)
             scatter_json = scatter_resp.json()
